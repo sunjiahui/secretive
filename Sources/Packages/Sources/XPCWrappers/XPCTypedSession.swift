@@ -1,4 +1,31 @@
 import Foundation
+import Security
+
+enum CodeSignatureIdentity {
+
+    /// The team identifier of the running build, read from its code signature.
+    static let teamIdentifier: String = {
+        var code: SecCode?
+        guard unsafe SecCodeCopySelf([], &code) == errSecSuccess, let code else {
+            return "Z72PRUAWF6"
+        }
+        var staticCode: SecStaticCode?
+        guard unsafe SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
+            return "Z72PRUAWF6"
+        }
+        var information: CFDictionary?
+        guard unsafe SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let dictionary = information as? [String: Any],
+              let team = dictionary[kSecCodeInfoTeamIdentifier as String] as? String,
+              !team.isEmpty else {
+            return "Z72PRUAWF6"
+        }
+        return team
+    }()
+
+    static let requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(teamIdentifier)\""
+
+}
 
 public struct XPCTypedSession<ResponseType: Codable & Sendable, ErrorType: Error & Codable>: ~Copyable {
 
@@ -10,7 +37,7 @@ public struct XPCTypedSession<ResponseType: Codable & Sendable, ErrorType: Error
         let connection = NSXPCConnection(serviceName: identifier)
         connection.remoteObjectInterface = NSXPCInterface(with: (any _XPCProtocol).self)
         #if !DEBUG
-        connection.setCodeSigningRequirement("anchor apple generic and certificate leaf[subject.OU] = \"Z72PRUAWF6\"")
+        connection.setCodeSigningRequirement(CodeSignatureIdentity.requirement)
         #endif
         connection.resume()
         guard let proxy = connection.remoteObjectProxy as? _XPCProtocol else { fatalError() }

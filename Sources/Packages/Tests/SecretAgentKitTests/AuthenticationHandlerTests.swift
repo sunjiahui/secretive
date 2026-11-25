@@ -67,7 +67,7 @@ public struct TestSecret: Secret {
 
 @MainActor @Suite struct AuthenticationHandlerTests {
 
-    let handler = AuthenticationHandler()
+    let handler = AuthenticationHandler(settingsStore: .init())
 
     @Test func applicationManagedRequiresAuthenticationByDefault() async throws {
         let context = TestContext(authenticationRequirement: .applicationManaged, testEvaluationResult: true, approval: .duration(.zero))
@@ -152,7 +152,7 @@ public struct TestSecret: Secret {
             calledPresentPending = true
         }
         let contextA = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true, approval: .manual)
-        let contextB = TestContext(authenticationRequirement: .notRequired, testEvaluationResult: true)
+        let contextB = TestContext(authenticationRequirement: .notRequiredWhileUnlocked, testEvaluationResult: true)
         var unauthenticatedResult = false
         Task {
             Task {
@@ -176,7 +176,7 @@ public struct TestSecret: Secret {
         }
         let contextA = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true)
         let contextB = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true)
-        let contextC = TestContext(authenticationRequirement: .notRequired, testEvaluationResult: true)
+        let contextC = TestContext(authenticationRequirement: .notRequiredWhileUnlocked, testEvaluationResult: true)
         Task {
             _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextA.secret), provenance: .test, target: nil), context: contextA)
         }

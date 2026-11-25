@@ -13,7 +13,7 @@ public final class XPCServiceDelegate: NSObject, NSXPCListenerDelegate {
         let exportedObject = exportedObject
         newConnection.exportedObject = exportedObject
 #if !DEBUG
-        newConnection.setCodeSigningRequirement("anchor apple generic and certificate leaf[subject.OU] = \"Z72PRUAWF6\"")
+        newConnection.setCodeSigningRequirement(CodeSignatureIdentity.requirement)
 #endif
         newConnection.resume()
         return true

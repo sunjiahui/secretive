@@ -16,9 +16,9 @@ struct CreateSecretView<StoreType: SecretStoreModifiable>: View {
 
     private var authenticationOptions: [AuthenticationRequirement] {
         if advanced || authenticationRequirement == .biometryCurrent {
-            [.presenceRequired, .applicationManaged, .notRequired, .biometryCurrent]
+            [.presenceRequired, .applicationManaged, .notRequiredWhileUnlocked, .notRequiredAfterFirstUnlock, .biometryCurrent]
         } else {
-            [.presenceRequired, .applicationManaged, .notRequired]
+            [.presenceRequired, .applicationManaged, .notRequiredWhileUnlocked]
         }
     }
 
@@ -32,9 +32,12 @@ struct CreateSecretView<StoreType: SecretStoreModifiable>: View {
                             ForEach(authenticationOptions) { option in
                                 HStack {
                                     switch option {
-                                    case .notRequired:
+                                    case .notRequiredWhileUnlocked:
                                         Image(systemName: "bell")
-                                        Text(.createSecretNotifyTitle)
+                                        Text(.createSecretWhileUnlockedNotifyTitle)
+                                    case .notRequiredAfterFirstUnlock:
+                                        Image(systemName: "lock.display")
+                                        Text(.createSecretAfterFirstUnlockNotifyTitle)
                                     case .presenceRequired:
                                         Image(systemName: "lock")
                                         Text(.createSecretRequireAuthenticationTitle)
@@ -52,9 +55,11 @@ struct CreateSecretView<StoreType: SecretStoreModifiable>: View {
                             }
                         }
                         Group {
-                            switch  authenticationRequirement {
-                            case .notRequired:
-                                Text(.createSecretNotifyDescription)
+                            switch authenticationRequirement {
+                            case .notRequiredAfterFirstUnlock:
+                                Text(.createSecretAfterFirstUnlockNotifyDescription)
+                            case .notRequiredWhileUnlocked:
+                                Text(.createSecretWhileUnlockedNotifyDescription)
                             case .presenceRequired:
                                 Text(.createSecretRequireAuthenticationDescription)
                             case .applicationManaged:
