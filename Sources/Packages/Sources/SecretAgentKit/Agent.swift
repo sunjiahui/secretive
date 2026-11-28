@@ -203,9 +203,10 @@ extension Agent {
             auditContext = signingContext
         }
         var request = SignatureRequest(secret: secret, provenance: provenance, target: target, gitContext: gitContext)
+        // Every app-managed request gets the authorization window so the user can choose a duration.
+        // Repository-scoped grants require verified Git context; otherwise the window offers key scope.
         request.requiresExplicitAuthorization = secret.authenticationRequirement == .applicationManaged
             && !exempt
-            && gitContext?.repository != nil
 
         let newContext = AuthenticationContext(secret: secret, requests: [request])
         let authorizationDetail = secret.authenticationRequirement == .applicationManaged

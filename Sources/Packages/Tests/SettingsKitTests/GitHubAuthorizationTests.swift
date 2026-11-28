@@ -180,14 +180,17 @@ import SecretKit
         #expect(!policy.github.requiresAuthentication(for: .pull))
         #expect(policy.github.requiresAuthentication(for: .push))
         #expect(policy.github.requiresAuthentication(for: .commitSigning))
+        #expect(policy.defaultAuthorizationDuration == 0)
     }
 
     @Test func policyRoundTrips() throws {
         var policy = AuthenticationPolicy()
         policy.github.protectedOperations.remove(.fetch)
         policy.github.repositories = [github]
+        policy.defaultAuthorizationDuration = 10 * 60
         let decoded = try JSONDecoder().decode(AuthenticationPolicy.self, from: JSONEncoder().encode(policy))
         #expect(decoded == policy)
+        #expect(decoded.defaultAuthorizationDuration == 10 * 60)
     }
 
 

@@ -24,17 +24,27 @@ Open **Settings → GitHub** to configure:
 - **Temporary authorizations** – repository grants created from the
   authorization window, with a chosen duration (5, 10, 30 or 60 minutes). They
   expire automatically and can be revoked at any time.
+- **Authorization prompt** – the default duration shown in the authorization
+  window. Choose **Ask every time** or a duration; you can still change it per
+  request.
 
 The authorization window appears before the system password/Touch ID prompt for
-an app-managed Git request that needs a decision. It shows the repository and
-operation, and offers:
+an app-managed request that needs a decision, including non-Git SSH requests.
+It shows the repository and operation when they can be verified, and offers a
+duration picker plus:
 
-- **Allow once** – authenticate for these pending requests only.
-- **Allow for…** – authenticate, then skip prompts for that repository for the
-  selected duration.
-- **Always allow this repository** – authenticate, then add the repository to
-  the whitelist.
+- **Authorize** – authenticate once. With **Ask every time**, only these pending
+  requests are authorized; with a duration, the grant below is also created.
+- **Always allow this repository** – visible only when the repository was
+  verified. Authenticate, then add the repository to the whitelist.
 - **Deny** – fail the pending request.
+
+The duration is repository-scoped when the repository was verified. If the
+client cannot be verified (for example a non-OpenSSH agent client or an unknown
+repository), the same picker is still shown, but the duration is scoped to the
+key and kept in SecretAgent memory until it expires. This is what lets clients
+such as cmux still skip repeated prompts for a short period without weakening
+repository rules or the whitelist.
 
 Choosing a duration, or adding a whitelist entry, still requires one
 authentication. The grant is written after that authentication succeeds.
@@ -193,7 +203,9 @@ With an app-managed test key registered on a test server, verify the following:
 | Remove trusted app; next request | Required |
 | Agent forwarding or unverified SSH binding | Required |
 | Existing hardware-protected key, with exemptions enabled | Required |
-| Non-system ssh or unknown repository, write | Required |
+| Non-system ssh or unknown repository, write | Window opens; duration is key-scoped |
+| Default duration set to 10 minutes, first request | Picker starts at 10 minutes |
+| Default duration set to Ask every time | Picker starts at Ask every time |
 | Decline authentication for a non-exempt request | Request fails |
 
 Source-only Linux checks do not validate macOS framework types, UI behavior,
@@ -214,13 +226,16 @@ ls-remote 和提交签名。默认全部勾选，因此在手动取消勾选前�
 只应添加不重要的仓库。“临时授权”由授权窗口创建，可选 5、10、30、60 分钟，
 到期自动失效，也可在设置中立即撤销。
 
-需要验证的、由应用控制验证的 Git 请求会先显示 Secretive 授权窗口，列出仓库和操作，
-可选择“允许一次”“允许…（时长）”“始终允许此仓库”或“拒绝”。
+需要验证、由应用控制验证的请求会先显示 Secretive 授权窗口（包括非 Git 的 SSH 请求），
+能验证时列出仓库和操作；窗口中有时长选择器和“授权”按钮，可选择“每次询问”或
+5 / 10 / 30 / 60 分钟。设置 → GitHub 的“授权提示”里可以设置默认时长，
+每次仍可在窗口中临时改选。“始终允许此仓库”只在仓库已验证时出现。
 选择时长或加入白名单仍需先完成一次密码 / Touch ID 验证，成功后才写入授权。
 原有的通知“保持验证 1 分钟 / 5 分钟 / 1 小时 / 24 小时”仍按密钥生效，不按仓库生效，行为不变。
 仓库和操作来自已验证的 `ssh` 进程参数（`git-receive-pack` / `git-upload-pack` /
 `git-upload-archive` 及仓库路径），主机名优先通过 `known_hosts` 解析；
-无法识别仓库时不会命中白名单或临时授权，但仍会按操作规则和默认策略要求验证。
+无法识别仓库时不会命中白名单或仓库临时授权；授权窗口仍会显示，此时时长按密钥生效，
+仅在 SecretAgent 内存中保持到期，适合 cmux 等非 OpenSSH 客户端。
 只要 Git 客户端使用经过验证的系统 `/usr/bin/ssh`，就可以使用这些规则；
 本地 Git 参数只用于细分 pull / clone / ls-remote，无法识别时按 fetch 处理（仍为只读）。
 即使嵌套命令伪装成读操作，`git push` 也始终按写操作处理。

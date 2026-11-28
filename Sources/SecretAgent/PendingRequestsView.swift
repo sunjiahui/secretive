@@ -12,6 +12,7 @@ struct PendingRequestsView: View {
     @Environment(\.dismissWindow) var dismiss
     @Environment(\.settingsStore) var settingsStore
     @State private var errorText: String?
+    @State private var selectedDuration: TimeInterval = 0
 
     init(authenticationHandler: some AuthenticationHandlerProtocol) {
         self.authenticationHandler = authenticationHandler
@@ -38,6 +39,9 @@ struct PendingRequestsView: View {
             }
         }
         .onAppear {
+            if let policy = try? settingsStore.loadAuthenticationPolicy() {
+                selectedDuration = policy.defaultAuthorizationDuration
+            }
             guard settingsStore.showDockItemWithPendingRequestsScreen else { return }
             var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
             unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToForegroundApplication))
@@ -85,38 +89,44 @@ struct PendingRequestsView: View {
                         }
                     }
                     Spacer()
-                    VStack(alignment: .trailing, spacing: 6) {
+                    VStack(alignment: .trailing, spacing: 8) {
                         if first.requiresExplicitAuthorization {
-                            Button("Allow once") {
-                                Task { await authorize(requests, duration: nil) }
+                            HStack(spacing: 8) {
+                                Picker("Authorization duration", selection: $selectedDuration) {
+                                    Text("Ask every time").tag(TimeInterval(0))
+                                    ForEach(Self.durationOptions, id: \.self) { seconds in
+                                        Text(durationLabel(seconds)).tag(seconds)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .frame(width: 150)
+                                Button("Authorize") {
+                                    Task { await authorize(requests, duration: selectedDuration > 0 ? selectedDuration : nil) }
+                                }
+                                .buttonBorderShape(.capsule)
+                                .primaryButton()
                             }
-                            .buttonBorderShape(.capsule)
-                            .primaryButton()
+                            Text(scopeDescription(first))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                                .frame(maxWidth: 240, alignment: .trailing)
+                            if let repository = first.gitContext?.repository {
+                                Button("Always allow this repository") {
+                                    Task { await whitelist(requests, repository: repository) }
+                                }
+                                .buttonStyle(.link)
+                                Text(verbatim: repository.displayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         } else {
                             Button(.pendingRequestsReviewBatchButton) {
                                 Task { await authorize(requests, duration: nil) }
                             }
                             .buttonBorderShape(.capsule)
                             .primaryButton()
-                        }
-                        if first.requiresExplicitAuthorization, let repository = first.gitContext?.repository {
-                            Menu {
-                                ForEach(Self.durationOptions, id: \.self) { seconds in
-                                    Button(durationLabel(seconds)) {
-                                        Task { await authorize(requests, duration: seconds) }
-                                    }
-                                }
-                            } label: {
-                                Text("Allow for…")
-                            }
-                            .menuStyle(.borderlessButton)
-                            Button("Always allow this repository") {
-                                Task { await whitelist(requests, repository: repository) }
-                            }
-                            .buttonStyle(.link)
-                            Text(verbatim: repository.displayName)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
                         Button("Deny") {
                             authenticationHandler.deny(Set(requests))
@@ -192,6 +202,17 @@ struct PendingRequestsView: View {
         }
     }
 
+    private func scopeDescription(_ request: SignatureRequest) -> String {
+        guard selectedDuration > 0 else {
+            return String(localized: "pending_requests_scope_once")
+        }
+        let duration = durationLabel(selectedDuration)
+        if let repository = request.gitContext?.repository {
+            return String(localized: "Repository \(repository.displayName) will be authorized for \(duration).")
+        }
+        return String(localized: "Key \(request.secret.name) will be authorized for \(duration).")
+    }
+
     private func durationLabel(_ seconds: TimeInterval) -> String {
         let formatter = DateComponentsFormatter()
         formatter.unitsStyle = .full
@@ -211,15 +232,27 @@ struct PendingRequestsView: View {
                 }
                 return
             }
-            if let duration, let repository = first.gitContext?.repository {
-                try settingsStore.grantGitHubRepository(repository, for: duration)
-                audit(
-                    request: first,
-                    repository: repository,
-                    outcome: .grantCreated,
-                    reason: .grantCreated,
-                    duration: min(max(duration, 60), 24 * 60 * 60)
-                )
+            if let duration, duration > 0 {
+                let clamped = min(max(duration, 60), 24 * 60 * 60)
+                if let repository = first.gitContext?.repository {
+                    try settingsStore.grantGitHubRepository(repository, for: duration)
+                    audit(
+                        request: first,
+                        repository: repository,
+                        outcome: .grantCreated,
+                        reason: .grantCreated,
+                        duration: clamped
+                    )
+                } else {
+                    authenticationHandler.rememberAuthentication(secret: first.secret, forDuration: clamped)
+                    audit(
+                        request: first,
+                        repository: nil,
+                        outcome: .grantCreated,
+                        reason: .keyGrant,
+                        duration: clamped
+                    )
+                }
             }
             if authenticationHandler.batchableRequests.isEmpty {
                 dismiss()
@@ -256,14 +289,14 @@ struct PendingRequestsView: View {
 
     private func audit(
         request: SignatureRequest,
-        repository: GitRepository,
+        repository: GitRepository?,
         outcome: AuthorizationAuditOutcome,
         reason: AuthorizationAuditReason,
         duration: TimeInterval?
     ) {
         let event = AuthorizationAuditEvent(
             repository: repository,
-            host: repository.host,
+            host: repository?.host ?? request.gitContext?.host,
             operation: request.gitContext?.operation,
             keyName: request.secret.name,
             origin: request.provenance.origin.displayName,
@@ -291,6 +324,10 @@ private struct TestHandler: AuthenticationHandlerProtocol {
     func persistAuthentication<SecretType>(secret: SecretType, forDuration duration: TimeInterval) async throws where SecretType : Secret {
 
     }
+    func rememberAuthentication<SecretType>(secret: SecretType, forDuration duration: TimeInterval) where SecretType : Secret {
+
+    }
+
 
     func setPendingRequestHandler(_ handler: @escaping () async throws -> Void) {
 

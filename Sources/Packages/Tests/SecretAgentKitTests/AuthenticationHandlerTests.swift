@@ -193,6 +193,16 @@ public struct TestSecret: Secret {
         #expect(contextB.evaluationResult == nil)
     }
 
+    @Test func rememberedKeyAuthorizationDoesNotPrompt() async throws {
+        let handler = AuthenticationHandler(settingsStore: .init())
+        let context = TestContext(authenticationRequirement: .applicationManaged, testEvaluationResult: false)
+        handler.rememberAuthentication(secret: context.secret, forDuration: 60)
+        let request = SignatureRequest(secret: context.secret, provenance: .test, target: nil)
+        let result = try await handler.authenticatedContext(for: request, context: context)
+        #expect(result != nil)
+        #expect(context.evaluationResult == nil)
+    }
+
     @Test func differentRepositoriesDoNotShareABatch() {
         let secret = AnySecret(TestSecret(attributes: .init(keyType: .ecdsa256, authentication: .applicationManaged)))
         let target = SigningRequestTarget.connection(.init(

@@ -9,6 +9,8 @@ public struct AuthenticationPolicy: Codable, Equatable, Sendable {
     public var allowGitReads = false
     public var programs: [TrustedProgram] = []
     public var github = GitHubPolicy()
+    /// Initial choice in the authorization window. Zero means authorize only the current request.
+    public var defaultAuthorizationDuration: TimeInterval = 0
 
     public init() {}
 
@@ -29,6 +31,7 @@ public struct AuthenticationPolicy: Codable, Equatable, Sendable {
         case allowGitReads
         case programs
         case github
+        case defaultAuthorizationDuration
     }
 
     public init(from decoder: any Decoder) throws {
@@ -45,6 +48,7 @@ public struct AuthenticationPolicy: Codable, Equatable, Sendable {
         self.allowGitReads = legacyAllowGitReads
         self.programs = programs
         self.github = github
+        self.defaultAuthorizationDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .defaultAuthorizationDuration) ?? 0
     }
 
     /// Evaluates the policy for a verified Git request. Unverified requests never receive an exemption.

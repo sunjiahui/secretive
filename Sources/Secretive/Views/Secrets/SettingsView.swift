@@ -124,6 +124,20 @@ struct SettingsView: View {
     private var githubForm: some View {
         Form {
             Section {
+                Picker("Default authorization duration", selection: defaultDurationBinding) {
+                    Text("Ask every time").tag(TimeInterval(0))
+                    ForEach(Self.durationOptions, id: \.self) { seconds in
+                        Text(durationLabel(seconds)).tag(seconds)
+                    }
+                }
+                Text("The authorization window starts with this choice. Repository-scoped grants are used when the repository can be verified; otherwise the grant is scoped to the key.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Authorization prompt")
+            }
+            .disabled(!loaded)
+            Section {
                 ForEach(GitOperation.configurable, id: \.self) { operation in
                     Toggle(isOn: requiresAuthenticationBinding(for: operation)) {
                         Text(verbatim: operationLabel(operation))
@@ -253,6 +267,17 @@ struct SettingsView: View {
         }
     }
 
+    private var defaultDurationBinding: Binding<TimeInterval> {
+        Binding(
+            get: { policy.defaultAuthorizationDuration },
+            set: { value in
+                var updated = policy
+                updated.defaultAuthorizationDuration = value
+                save(updated, auditReason: .policyChanged, auditDetail: "default-duration=\(Int(value))")
+            }
+        )
+    }
+
     private func requiresAuthenticationBinding(for operation: GitOperation) -> Binding<Bool> {
         Binding(
             get: { policy.github.requiresAuthentication(for: operation) },
@@ -266,6 +291,14 @@ struct SettingsView: View {
                 save(updated, auditReason: .policyChanged, auditDetail: "\(operation.rawValue)=\(required)")
             }
         )
+    }
+
+    private func durationLabel(_ seconds: TimeInterval) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.unitsStyle = .full
+        formatter.allowedUnits = [.minute, .hour]
+        formatter.maximumUnitCount = 1
+        return formatter.string(from: seconds) ?? "\(Int(seconds / 60)) min"
     }
 
     private func operationLabel(_ operation: GitOperation) -> String {
@@ -436,4 +469,8 @@ struct SettingsView: View {
         save(updated)
         self.selectedProgram = nil
     }
+
+    private static let durationOptions: [TimeInterval] = [
+        5 * 60, 10 * 60, 30 * 60, 60 * 60,
+    ]
 }

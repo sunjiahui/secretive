@@ -16,6 +16,7 @@ public enum AuthorizationAuditReason: String, Codable, Sendable {
     case readOperation = "read-operation"
     case whitelistedRepository = "whitelisted-repository"
     case temporaryGrant = "temporary-grant"
+    case keyGrant = "key-grant"
     case trustedProgram = "trusted-program"
     case userApproved = "user-approved"
     case userDenied = "user-denied"

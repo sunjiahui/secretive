@@ -91,6 +91,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     func setPendingRequestHandler(_ handler: @escaping () async throws -> Void)
     func authenticatedContext(for request: SignatureRequest, context: any AuthenticationContextProtocol) async throws -> (any AuthenticationContextProtocol)?
     func persistAuthentication<SecretType: Secret>(secret: SecretType, forDuration duration: TimeInterval) async throws
+    func rememberAuthentication<SecretType: Secret>(secret: SecretType, forDuration duration: TimeInterval)
     @discardableResult func requestAuthentication(for requests: Set<SignatureRequest>) async throws -> Bool
     func deny(_ requests: Set<SignatureRequest>)
     func denyAllExplicitRequests()
@@ -240,6 +241,13 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         let success = try await context.evaluate(requireBiometrics: secret.authenticationRequirement == .biometryCurrent)
         guard success else { return }
         authenticatedContexts[AnySecret(secret)] = context
+    }
+
+    /// Remembers a successful authorization for a duration without prompting again. Used for
+    /// key-scoped grants when a repository cannot be verified.
+    public func rememberAuthentication<SecretType: Secret>(secret: SecretType, forDuration duration: TimeInterval) {
+        guard duration > 0 else { return }
+        authenticatedContexts[AnySecret(secret)] = AuthenticationContext(secret: secret, duration: duration)
     }
 
     @discardableResult
