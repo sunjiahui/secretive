@@ -193,6 +193,61 @@ public struct TestSecret: Secret {
         #expect(contextB.evaluationResult == nil)
     }
 
+    @Test func differentRepositoriesDoNotShareABatch() {
+        let secret = AnySecret(TestSecret(attributes: .init(keyType: .ecdsa256, authentication: .applicationManaged)))
+        let target = SigningRequestTarget.connection(.init(
+            username: "git",
+            hasSignature: false,
+            publicKeyAlgorithm: "ssh-ed25519",
+            publicKey: Data(),
+            hostKey: Data([1]),
+            host: "github.com"
+        ))
+        let repositoryA = GitRepository(host: "github.com", path: "owner/a")!
+        let repositoryB = GitRepository(host: "github.com", path: "owner/b")!
+        let requestA = SignatureRequest(
+            secret: secret,
+            provenance: .test,
+            target: target,
+            gitContext: GitRequestContext(repository: repositoryA, host: "github.com", operation: .push)
+        )
+        let requestB = SignatureRequest(
+            secret: secret,
+            provenance: .test,
+            target: target,
+            gitContext: GitRequestContext(repository: repositoryB, host: "github.com", operation: .push)
+        )
+        #expect(requestA.batchID != requestB.batchID)
+    }
+
+    @Test func explicitGitRequestPresentsWindowAndCanBeDenied() async throws {
+        let handler = AuthenticationHandler(settingsStore: .init())
+        var calledPresentPending = false
+        handler.setPendingRequestHandler {
+            calledPresentPending = true
+        }
+        let context = TestContext(authenticationRequirement: .applicationManaged, testEvaluationResult: true)
+        let repository = GitRepository(host: "github.com", path: "owner/repo")!
+        let request = SignatureRequest(
+            secret: context.secret,
+            provenance: .test,
+            target: nil,
+            gitContext: GitRequestContext(repository: repository, host: "github.com", operation: .push),
+            requiresExplicitAuthorization: true
+        )
+        let task = Task {
+            try await handler.authenticatedContext(for: request, context: context)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(calledPresentPending)
+        #expect(handler.batchableRequests.count == 1)
+        handler.deny([request])
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        #expect(handler.batchableRequests.isEmpty)
+    }
+
     @Test func batching() async throws {
 
     }

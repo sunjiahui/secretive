@@ -17,13 +17,25 @@ public struct SignatureRequest: Identifiable, Hashable, Sendable, Comparable {
     public let secret: AnySecret
     public let provenance: SigningRequestProvenance
     public let target: SigningRequestTarget?
+    /// Verified Git context, when the request was made by Git over SSH.
+    public let gitContext: GitRequestContext?
+    /// Whether the user must be offered an explicit authorization choice instead of an immediate system prompt.
+    public var requiresExplicitAuthorization: Bool
 
-    public init(secret: AnySecret, provenance: SigningRequestProvenance, target: SigningRequestTarget?) {
+    public init(
+        secret: AnySecret,
+        provenance: SigningRequestProvenance,
+        target: SigningRequestTarget?,
+        gitContext: GitRequestContext? = nil,
+        requiresExplicitAuthorization: Bool = false
+    ) {
         self.id = UUID()
         self.date = Date()
         self.secret = secret
         self.provenance = provenance
         self.target = target
+        self.gitContext = gitContext
+        self.requiresExplicitAuthorization = requiresExplicitAuthorization
     }
 
     public var batchID: Int {
@@ -36,6 +48,7 @@ public struct SignatureRequest: Identifiable, Hashable, Sendable, Comparable {
         provenance.batchID.hash(into: &hasher)
         target.batchID.hash(into: &hasher)
         secret.id.hash(into: &hasher)
+        gitContext?.hash(into: &hasher)
         return hasher.finalize()
     }
 

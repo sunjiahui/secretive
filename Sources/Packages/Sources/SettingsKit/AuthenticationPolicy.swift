@@ -1,10 +1,14 @@
 import Foundation
+import SecretKit
 
 /// Exemptions apply only to keys explicitly created with application-managed authentication.
 public struct AuthenticationPolicy: Codable, Equatable, Sendable {
 
+    /// Legacy read-operation switch. New builds use ``GitHubPolicy/protectedOperations`` instead.
+    /// The value is still written so older builds keep requiring authentication when a rule is removed.
     public var allowGitReads = false
     public var programs: [TrustedProgram] = []
+    public var github = GitHubPolicy()
 
     public init() {}
 
@@ -20,60 +24,127 @@ public struct AuthenticationPolicy: Codable, Equatable, Sendable {
             self.requirement = requirement
         }
     }
-}
 
-/// Parses argv, never a shell command string. Unknown options and aliases require authentication.
-public enum GitReadCommand {
+    private enum CodingKeys: String, CodingKey {
+        case allowGitReads
+        case programs
+        case github
+    }
 
-    public static func matches(_ arguments: [String]) -> Bool {
-        guard !arguments.isEmpty else { return false }
-        var index = 1
-        let flags: Set<String> = [
-            "--no-pager", "--paginate", "--no-replace-objects", "--literal-pathspecs",
-            "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
-        ]
-        let options: Set<String> = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]
-        while index < arguments.count {
-            let argument = arguments[index]
-            if argument == "fetch" || argument == "pull" { return true }
-            if flags.contains(argument) {
-                index += 1
-            } else if options.contains(argument) {
-                guard index + 1 < arguments.count, !arguments[index + 1].isEmpty else { return false }
-                index += 2
-            } else if ["--git-dir=", "--work-tree=", "--namespace=", "--config-env="].contains(where: {
-                argument.hasPrefix($0) && argument.count > $0.count
-            }) || ((argument.hasPrefix("-C") || argument.hasPrefix("-c")) && argument.count > 2) {
-                index += 1
-            } else {
-                return false
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let programs = try container.decodeIfPresent([TrustedProgram].self, forKey: .programs) ?? []
+        let legacyAllowGitReads = try container.decodeIfPresent(Bool.self, forKey: .allowGitReads) ?? false
+        let decodedGitHub = try container.decodeIfPresent(GitHubPolicy.self, forKey: .github)
+        var github = decodedGitHub ?? GitHubPolicy()
+        if decodedGitHub == nil, legacyAllowGitReads {
+            // Migration from the previous fork behavior: pull/fetch were exempt, push and signing were not.
+            github.protectedOperations.remove(.fetch)
+            github.protectedOperations.remove(.pull)
+        }
+        self.allowGitReads = legacyAllowGitReads
+        self.programs = programs
+        self.github = github
+    }
+
+    /// Evaluates the policy for a verified Git request. Unverified requests never receive an exemption.
+    public func authorization(
+        for context: GitRequestContext?,
+        verified: Bool,
+        grants: [GitHubAuthorizationGrant],
+        now: Date = .now,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> GitAuthorization {
+        guard verified else { return .authenticationRequired(.unverifiedConnection) }
+        if let repository = context?.repository {
+            if github.isWhitelisted(repository) {
+                return .exempt(.whitelistedRepository)
+            }
+            if grants.contains(where: { $0.repository.isSameRepository(as: repository) && $0.isActive(now: now, uptime: uptime) }) {
+                return .exempt(.temporaryGrant)
             }
         }
-        return false
+        guard let operation = context?.operation else {
+            return .authenticationRequired(.unknownOperation)
+        }
+        guard operation != .unknown else {
+            return .authenticationRequired(.unknownOperation)
+        }
+        guard github.requiresAuthentication(for: operation) else {
+            return .exempt(.readOperation)
+        }
+        return .authenticationRequired(.protectedOperation)
     }
+
 }
 
-/// Bounded decoding of macOS KERN_PROCARGS2. Environment variables are never decoded or retained.
-public enum ProcessArguments {
+/// GitHub/Git authorization rules. Whitelisted repositories and temporary grants apply before operation rules.
+public struct GitHubPolicy: Codable, Equatable, Sendable {
 
-    public static let maximumBytes = 262_144
+    /// Operations that still require authentication. `unknown` is always protected.
+    public var protectedOperations: Set<GitOperation> = Set(GitOperation.allCases)
+    /// Repositories that never require authentication, including for writes.
+    public var repositories: [GitRepository] = []
 
-    public static func decode(_ data: [UInt8]) -> [String]? {
-        guard data.count >= 5, data.count <= maximumBytes else { return nil }
-        // All supported macOS architectures use little endian Int32 argc.
-        let count = data.prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << ($1.offset * 8) }
-        guard count > 0, count <= 4096 else { return nil }
-        var index = 4
-        guard let executableEnd = data[index...].firstIndex(of: 0), executableEnd > index else { return nil }
-        index = executableEnd
-        while index < data.count && data[index] == 0 { index += 1 }
-        var arguments: [String] = []
-        for _ in 0..<count {
-            guard index < data.count, let end = data[index...].firstIndex(of: 0),
-                  let argument = String(bytes: data[index..<end], encoding: .utf8) else { return nil }
-            arguments.append(argument)
-            index = end + 1
-        }
-        return arguments
+    public init() {}
+
+    public func requiresAuthentication(for operation: GitOperation) -> Bool {
+        guard operation != .unknown else { return true }
+        return protectedOperations.contains(operation)
     }
+
+    public func isWhitelisted(_ repository: GitRepository) -> Bool {
+        repositories.contains { $0.isSameRepository(as: repository) }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case protectedOperations
+        case repositories
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.protectedOperations = try container.decodeIfPresent(Set<GitOperation>.self, forKey: .protectedOperations) ?? Set(GitOperation.allCases)
+        self.repositories = try container.decodeIfPresent([GitRepository].self, forKey: .repositories) ?? []
+    }
+
+}
+
+extension GitRepository {
+
+    public func isSameRepository(as other: GitRepository) -> Bool {
+        host.caseInsensitiveCompare(other.host) == .orderedSame && path.caseInsensitiveCompare(other.path) == .orderedSame
+    }
+
+}
+
+/// The result of evaluating a verified Git request against the policy.
+public enum GitAuthorization: Equatable, Sendable {
+
+    case exempt(GitExemptionReason)
+    case authenticationRequired(GitAuthenticationReason)
+
+    public var isExempt: Bool {
+        if case .exempt(_) = self { return true }
+        return false
+    }
+
+    public var exemptionReason: GitExemptionReason? {
+        if case .exempt(let reason) = self { return reason }
+        return nil
+    }
+
+}
+
+public enum GitExemptionReason: String, Codable, Equatable, Sendable {
+    case readOperation = "read-operation"
+    case whitelistedRepository = "whitelisted-repository"
+    case temporaryGrant = "temporary-grant"
+    case trustedProgram = "trusted-program"
+}
+
+public enum GitAuthenticationReason: String, Codable, Equatable, Sendable {
+    case protectedOperation = "protected-operation"
+    case unknownOperation = "unknown-operation"
+    case unverifiedConnection = "unverified-connection"
 }

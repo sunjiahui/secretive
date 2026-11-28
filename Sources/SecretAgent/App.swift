@@ -49,7 +49,8 @@ struct SecretAgent: App {
                         storeList: storeList,
                         certificateStore: certificateStore,
                         authenticationHandler: authenticationHandler,
-                        witness: notifier
+                        witness: notifier,
+                        auditLog: .default
                     )
                     for await session in socketController.sessions {
                         Task {

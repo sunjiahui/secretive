@@ -81,7 +81,7 @@ let package = Package(
         ),
         .target(
             name: "SettingsKit",
-            dependencies: [],
+            dependencies: ["SecretKit"],
             resources: [localization],
             swiftSettings: swiftSettings,
         ),
@@ -93,7 +93,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SettingsKitTests",
-            dependencies: ["SettingsKit"],
+            dependencies: ["SettingsKit", "SecretKit"],
         ),
         .testTarget(
             name: "SecretAgentKitTests",

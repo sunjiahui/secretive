@@ -11,7 +11,8 @@ extension URL {
 
     public static var socketPath: String {
         #if DEBUG
-        URL.agentHomeURL.appendingPathComponent("socket-debug.ssh").path()
+        // Sandbox container paths are long; keep well below the 104-byte sun_path limit.
+        URL.agentHomeURL.appendingPathComponent("d.ssh").path()
         #else
         URL.agentHomeURL.appendingPathComponent("socket.ssh").path()
         #endif

@@ -91,7 +91,9 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     func setPendingRequestHandler(_ handler: @escaping () async throws -> Void)
     func authenticatedContext(for request: SignatureRequest, context: any AuthenticationContextProtocol) async throws -> (any AuthenticationContextProtocol)?
     func persistAuthentication<SecretType: Secret>(secret: SecretType, forDuration duration: TimeInterval) async throws
-    func requestAuthentication(for requests: Set<SignatureRequest>) async throws
+    @discardableResult func requestAuthentication(for requests: Set<SignatureRequest>) async throws -> Bool
+    func deny(_ requests: Set<SignatureRequest>)
+    func denyAllExplicitRequests()
 }
 
 @Observable @MainActor public class AuthenticationHandler: AuthenticationHandlerProtocol {
@@ -103,6 +105,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     private var lastBatchAuthPresentation: Set<SignatureRequest>?
     private var presentPendingAuth: (() async throws -> Void)?
+    private var explicitPresentationActive = false
     private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "AuthenticationHandler")
     private let settingsStore: SettingsStore
 
@@ -143,6 +146,27 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         defer {
             logger.log("Removed hold for \(request.id)")
             waitingRequests.remove(request)
+            if waitingRequests.isEmpty {
+                explicitPresentationActive = false
+            }
+        }
+
+        if request.requiresExplicitAuthorization, presentPendingAuth != nil {
+            // Git requests that require a decision get the Secretive window first, so the user can choose
+            // a duration or whitelist the repository instead of only accepting a system prompt.
+            while activeTask != nil {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            if !explicitPresentationActive {
+                explicitPresentationActive = true
+                do {
+                    try await presentPendingAuth?()
+                } catch {
+                    explicitPresentationActive = false
+                    throw error
+                }
+            }
+            return try await waitUntilRequestActedOn(request)
         }
 
         if settingsStore.multipleRequestScreenEnabled && waitingRequests.count >= settingsStore.multipleRequestScreenCountThreshold {
@@ -178,7 +202,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         logger.log("Auth prompt was cancelled, waiting for explicit auth")
         // At this point, we essentially just block the task until either the request has been authenticated "externally" via the pending view.
         while waitingRequests.contains(request) {
-            if waitingRequests != lastBatchAuthPresentation && waitingRequests.count >= settingsStore.multipleRequestScreenCountThreshold {
+            if !explicitPresentationActive && waitingRequests != lastBatchAuthPresentation && waitingRequests.count >= settingsStore.multipleRequestScreenCountThreshold {
                 // If we're about to present a batch, we cancel the individual auth prompt, and show the batch one.
                 logger.log("Multiple pending requests exist, cancelling existing auth prompt")
                 activeTask?.cancel()
@@ -218,17 +242,35 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         authenticatedContexts[AnySecret(secret)] = context
     }
 
-    public func requestAuthentication(for requests: Set<SignatureRequest>) async throws {
+    @discardableResult
+    public func requestAuthentication(for requests: Set<SignatureRequest>) async throws -> Bool {
         activeTask?.cancel()
-        guard let first = requests.first else { return }
+        guard let first = requests.first else { return false }
         let context = AuthenticationContext(secret: first.secret, requests: requests)
         let success = (try? await context.evaluate(requireBiometrics: first.secret.authenticationRequirement == .biometryCurrent)) ?? false
         guard success else {
-            waitingRequests.subtract(requests)
-            return
+            deny(requests)
+            return false
         }
         // Even single-use ones get stuffed into authenticatedContexts, so that it can unblock the response path.
         authenticatedContexts[AnySecret(first.secret)] = context
+        return true
+    }
+
+    /// Removes requests from the pending set. The waiting request then fails with `CancellationError`.
+    public func deny(_ requests: Set<SignatureRequest>) {
+        waitingRequests.subtract(requests)
+        if waitingRequests.isEmpty {
+            explicitPresentationActive = false
+            lastBatchAuthPresentation = nil
+        }
+    }
+
+    /// Called when the authorization window is closed without an explicit decision.
+    public func denyAllExplicitRequests() {
+        let explicit = Set(waitingRequests.filter { $0.requiresExplicitAuthorization })
+        guard !explicit.isEmpty else { return }
+        deny(explicit)
     }
 
 }

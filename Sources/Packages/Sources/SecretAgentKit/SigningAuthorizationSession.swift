@@ -3,6 +3,7 @@ import Darwin
 import Security
 import SettingsKit
 import SSHProtocolKit
+import SecretKit
 
 /// Fresh, bounded authorization evidence for one socket. Descriptive UI provenance is not an authorization token.
 @MainActor public final class SigningAuthorizationSession {
@@ -20,38 +21,99 @@ import SSHProtocolKit
         binding.record(hostKey: context.hostKeyBlob, sessionID: context.sessionID, forwarding: context.forwarding)
     }
 
-    func isExempt(payload: Data, keyBlob: Data, policy: AuthenticationPolicy) -> Bool {
-        guard policy.allowGitReads || !policy.programs.isEmpty else { return false }
+    struct Assessment: Sendable {
+        let context: GitRequestContext?
+        let verified: Bool
+        let authorization: GitAuthorization
+    }
+
+    /// Resolves the repository and operation from the verified `ssh` peer, then evaluates the policy.
+    /// Trusted-program exemptions keep their previous all-request behavior.
+    func assess(
+        payload: Data,
+        keyBlob: Data,
+        policy: AuthenticationPolicy,
+        grants: [GitHubAuthorizationGrant],
+        resolvedHost: String?
+    ) -> Assessment {
+        let unavailable = Assessment(
+            context: nil,
+            verified: false,
+            authorization: .authenticationRequired(.unverifiedConnection)
+        )
         guard let initialPeer, fileHandle.pidOfConnectedProcess == initialPeer.pid,
-              let peer = ProcessIdentity(pid: initialPeer.pid), peer.uid == geteuid(), peer.sameProcess(as: initialPeer),
-              let chain = processChain(from: peer) else { return false }
+              let peer = ProcessIdentity(pid: initialPeer.pid), peer.uid == geteuid(),
+              peer.sameProcess(as: initialPeer),
+              let chain = processChain(from: peer) else { return unavailable }
+
+        for program in policy.programs {
+            if chain.contains(where: { $0.path == program.executablePath && $0.satisfies(program.requirement) }) {
+                guard chain.allSatisfy({ $0.isCurrent }) else { return unavailable }
+                return Assessment(
+                    context: gitContext(for: peer, chain: chain, resolvedHost: resolvedHost),
+                    verified: false,
+                    authorization: .exempt(.trustedProgram)
+                )
+            }
+        }
 
         // A forwarded request still has a local ssh -> Terminal ancestry. It needs connection evidence too.
         let peerName = URL(fileURLWithPath: peer.path).lastPathComponent
         let sshNames: Set<String> = ["ssh", "sshd", "sshd-session"]
-        if sshNames.contains(peerName) || binding.hasBindingAttempt {
-            guard peer.path == "/usr/bin/ssh", peer.satisfies("anchor apple"),
-                  binding.permits(payload: payload, keyBlob: keyBlob) else { return false }
+        let isSSHPeer = sshNames.contains(peerName)
+        let bindingPermits = binding.permits(payload: payload, keyBlob: keyBlob)
+        if isSSHPeer || binding.hasBindingAttempt {
+            guard peer.path == "/usr/bin/ssh", peer.satisfies("anchor apple"), bindingPermits else {
+                return unavailable
+            }
         } else if chain.contains(where: { sshNames.contains(URL(fileURLWithPath: $0.path).lastPathComponent) }) {
-            return false
+            return unavailable
         }
 
-        for program in policy.programs {
-            if chain.contains(where: { $0.path == program.executablePath && $0.satisfies(program.requirement) }) {
-                return chain.allSatisfy { $0.isCurrent }
-            }
+        guard isSSHPeer, let context = gitContext(for: peer, chain: chain, resolvedHost: resolvedHost) else {
+            return Assessment(context: nil, verified: false, authorization: .authenticationRequired(.unverifiedConnection))
         }
-        guard policy.allowGitReads, peer.path == "/usr/bin/ssh",
-              binding.permits(payload: payload, keyBlob: keyBlob) else { return false }
-        // The nearest Git invocation wins. A nested push must not inherit an outer fetch's exemption.
-        guard let git = chain.first(where: { URL(fileURLWithPath: $0.path).lastPathComponent == "git" }),
-              ["/usr/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git",
-               "/Library/Developer/CommandLineTools/usr/libexec/git-core/git",
-               "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
-               "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git"].contains(git.path),
-              git.satisfies("anchor apple"), let arguments = git.arguments,
-              GitReadCommand.matches(arguments) else { return false }
-        return chain.allSatisfy { $0.isCurrent }
+        guard bindingPermits, chain.allSatisfy({ $0.isCurrent }) else {
+            return Assessment(context: context, verified: false, authorization: .authenticationRequired(.unverifiedConnection))
+        }
+        return Assessment(
+            context: context,
+            verified: true,
+            authorization: policy.authorization(for: context, verified: true, grants: grants)
+        )
+    }
+
+    private func gitContext(for peer: ProcessIdentity, chain: [ProcessIdentity], resolvedHost: String?) -> GitRequestContext? {
+        guard let arguments = peer.arguments, let invocation = GitSSHInvocation.parse(arguments) else { return nil }
+        let host = normalizedHost(resolvedHost) ?? invocation.host
+        let repository = host.flatMap { host in
+            invocation.repositoryPath.flatMap { GitRepository(host: host, path: $0) }
+        }
+        let operation = GitOperationResolver.resolve(remote: invocation.operation, local: localGitOperations(in: chain))
+        return GitRequestContext(repository: repository, host: host, operation: operation)
+    }
+
+    private func localGitOperations(in chain: [ProcessIdentity]) -> [GitOperation] {
+        // The remote command is the authorization evidence. Local Git argv is only used to label reads
+        // more precisely (pull, clone, ls-remote), so any Git client using the verified system ssh works.
+        chain.compactMap { process in
+            guard URL(fileURLWithPath: process.path).lastPathComponent == "git",
+                  let arguments = process.arguments else { return nil }
+            return GitCommandParser.operation(from: arguments)
+        }
+    }
+
+    private func normalizedHost(_ raw: String?) -> String? {
+        guard var host = raw?.split(separator: ",").first.map(String.init) else { return nil }
+        host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.hasPrefix("["), let closing = host.firstIndex(of: "]") {
+            host = String(host[host.index(after: host.startIndex)..<closing])
+        } else if let colon = host.lastIndex(of: ":"),
+                  host[host.index(after: colon)...].isEmpty == false,
+                  host[host.index(after: colon)...].allSatisfy(\.isNumber) {
+            host = String(host[..<colon])
+        }
+        return GitRepository(host: host, path: "probe")?.host
     }
 
     private func processChain(from peer: ProcessIdentity) -> [ProcessIdentity]? {

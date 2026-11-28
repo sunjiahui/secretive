@@ -19,6 +19,8 @@ public final class Agent: Sendable {
     private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "Agent")
 
     private let policyProvider: @MainActor @Sendable () throws -> AuthenticationPolicy
+    private let grantsProvider: @MainActor @Sendable () throws -> [GitHubAuthorizationGrant]
+    private let auditLog: AuthorizationAuditLog?
 
     /// Initializes an agent with a store list and a witness.
     /// - Parameters:
@@ -29,7 +31,9 @@ public final class Agent: Sendable {
         certificateStore: CertificateStore,
         authenticationHandler: AuthenticationHandler,
         witness: SigningWitness? = nil,
-        policyProvider: @escaping @MainActor @Sendable () throws -> AuthenticationPolicy = { try SettingsStore().loadAuthenticationPolicy() }
+        policyProvider: @escaping @MainActor @Sendable () throws -> AuthenticationPolicy = { try SettingsStore().loadAuthenticationPolicy() },
+        grantsProvider: @escaping @MainActor @Sendable () throws -> [GitHubAuthorizationGrant] = { try SettingsStore().loadGitHubGrants() },
+        auditLog: AuthorizationAuditLog? = nil
     ) {
         logger.debug("Agent is running")
         self.storeList = storeList
@@ -37,6 +41,8 @@ public final class Agent: Sendable {
         self.authenticationHandler = authenticationHandler
         self.witness = witness
         self.policyProvider = policyProvider
+        self.grantsProvider = grantsProvider
+        self.auditLog = auditLog
     }
     
 }
@@ -86,7 +92,7 @@ extension Agent {
                 }
                 _ = target
                 response.append(SSHAgent.Response.agentSignResponse.data)
-                response.append(try await sign(data: context.dataToSign.raw, keyBlob: context.keyBlob, provenance: provenance, target: target, authorizationSession: authorizationSession))
+                response.append(try await sign(data: context.dataToSign.raw, keyBlob: context.keyBlob, provenance: provenance, target: target, hosts: hosts, authorizationSession: authorizationSession))
                 logger.debug("Agent returned \(SSHAgent.Response.agentSignResponse.debugDescription)")
             case .protocolExtension(.openSSH(.sessionBind(let bind))):
                 guard let authorizationSession, await authorizationSession.record(bind) else { throw BindingFailure() }
@@ -139,7 +145,14 @@ extension Agent {
     ///   - data: The data to sign.
     ///   - provenance: A ``SecretKit.SigningRequestProvenance`` object describing the origin of the request.
     /// - Returns: An OpenSSH formatted Data payload containing the signed data response.
-    func sign(data: Data, keyBlob: Data, provenance: SigningRequestProvenance, target: SigningRequestTarget?, authorizationSession: SigningAuthorizationSession? = nil) async throws -> Data {
+    func sign(
+        data: Data,
+        keyBlob: Data,
+        provenance: SigningRequestProvenance,
+        target: SigningRequestTarget?,
+        hosts: [Data: String]? = nil,
+        authorizationSession: SigningAuthorizationSession? = nil
+    ) async throws -> Data {
         guard let (secret, store) = await secret(matching: keyBlob) else {
             let keyBlobHex = keyBlob.formatted(.hex())
             logger.debug("Agent did not have a key matching \(keyBlobHex)")
@@ -154,27 +167,141 @@ extension Agent {
         }
         logger.debug("Witness did not object")
 
-        let request = SignatureRequest(secret: secret, provenance: provenance, target: target)
-        let newContext = AuthenticationContext(secret: secret, requests: [request])
-        let exempt: Bool
-        if secret.authenticationRequirement == .applicationManaged, let authorizationSession {
+        var resolvedHost: String?
+        if case .connection(let payload) = target {
+            resolvedHost = hosts?[payload.hostKey]
+        }
+
+        let policy: AuthenticationPolicy
+        var policyReadFailed = false
+        if secret.authenticationRequirement == .applicationManaged {
             do {
-                let policy = try await policyProvider()
-                exempt = await authorizationSession.isExempt(payload: data, keyBlob: keyBlob, policy: policy)
+                policy = try await policyProvider()
             } catch {
                 logger.error("Unable to read authentication exemptions; requiring authentication.")
-                exempt = false
+                policy = AuthenticationPolicy()
+                policyReadFailed = true
             }
         } else {
-            exempt = false
+            policy = AuthenticationPolicy()
         }
-        let context = try await authenticationHandler.authenticatedContext(for: request, context: newContext, exempt: exempt)
+        let grants = secret.authenticationRequirement == .applicationManaged ? ((try? await grantsProvider()) ?? []) : []
+        let assessment = await authorizationSession?.assess(
+            payload: data,
+            keyBlob: keyBlob,
+            policy: policy,
+            grants: grants,
+            resolvedHost: resolvedHost
+        )
+        let exempt = secret.authenticationRequirement == .applicationManaged && (assessment?.authorization.isExempt ?? false)
+        // Only verified connection evidence may drive repository UI or repository-scoped choices.
+        var gitContext = assessment?.verified == true ? assessment?.context : nil
+        var auditContext = assessment?.context
+        if gitContext == nil, case .signature(let payload) = target, payload.namespace == "git" {
+            let signingContext = GitRequestContext(repository: nil, host: nil, operation: .commitSigning)
+            gitContext = signingContext
+            auditContext = signingContext
+        }
+        var request = SignatureRequest(secret: secret, provenance: provenance, target: target, gitContext: gitContext)
+        request.requiresExplicitAuthorization = secret.authenticationRequirement == .applicationManaged
+            && !exempt
+            && gitContext?.repository != nil
+
+        let newContext = AuthenticationContext(secret: secret, requests: [request])
+        let authorizationDetail = secret.authenticationRequirement == .applicationManaged
+            ? Self.authorizationDetail(
+                for: assessment?.authorization,
+                verified: assessment?.verified ?? false,
+                policyReadFailed: policyReadFailed
+            )
+            : nil
         logger.debug("Application-managed authentication exemption: \(exempt)")
-        let result = try await store.sign(data: data, with: secret, for: provenance, target: target, context: context?.laContext)
-        let signedData = signatureWriter.data(secret: secret, signature: result)
-        try await witness?.witness(accessTo: secret, from: store, by: provenance, target: target, offerPersistence: secret.authenticationRequirement.required && !exempt)
-        logger.debug("Agent signed request")
-        return signedData
+        do {
+            let context = try await authenticationHandler.authenticatedContext(for: request, context: newContext, exempt: exempt)
+            let result = try await store.sign(data: data, with: secret, for: provenance, target: target, context: context?.laContext)
+            let signedData = signatureWriter.data(secret: secret, signature: result)
+            try await witness?.witness(accessTo: secret, from: store, by: provenance, target: target, offerPersistence: secret.authenticationRequirement.required && !exempt)
+            audit(
+                secret: secret,
+                keyBlob: keyBlob,
+                provenance: provenance,
+                context: auditContext,
+                outcome: exempt ? .exempt : .authorized,
+                reason: exempt
+                    ? (assessment?.authorization.exemptionReason.flatMap(Self.auditReason(from:)) ?? .userApproved)
+                    : (secret.authenticationRequirement == .applicationManaged ? .userApproved : .hardwareKey),
+                detail: authorizationDetail
+            )
+            logger.debug("Agent signed request")
+            return signedData
+        } catch {
+            audit(
+                secret: secret,
+                keyBlob: keyBlob,
+                provenance: provenance,
+                context: auditContext,
+                outcome: error is CancellationError ? .denied : .failed,
+                reason: error is CancellationError ? .userDenied : .signingFailed,
+                detail: authorizationDetail
+            )
+            throw error
+        }
+    }
+
+    private static func authorizationDetail(
+        for authorization: GitAuthorization?,
+        verified: Bool,
+        policyReadFailed: Bool
+    ) -> String? {
+        var parts: [String] = []
+        if let authorization {
+            switch authorization {
+            case .exempt(let reason):
+                parts.append("exempt:\(reason.rawValue)")
+            case .authenticationRequired(let reason):
+                parts.append("required:\(reason.rawValue)")
+            }
+        }
+        parts.append("verified:\(verified)")
+        if policyReadFailed { parts.append("policy-read-failed") }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private static func auditReason(from reason: GitExemptionReason) -> AuthorizationAuditReason {
+        switch reason {
+        case .readOperation: .readOperation
+        case .whitelistedRepository: .whitelistedRepository
+        case .temporaryGrant: .temporaryGrant
+        case .trustedProgram: .trustedProgram
+        }
+    }
+
+    private func audit(
+        secret: AnySecret,
+        keyBlob: Data,
+        provenance: SigningRequestProvenance,
+        context: GitRequestContext?,
+        outcome: AuthorizationAuditOutcome,
+        reason: AuthorizationAuditReason,
+        detail: String? = nil
+    ) {
+        guard let auditLog else { return }
+        let fingerprint = SHA256.hash(data: keyBlob).map { byte in
+            let hex = String(byte, radix: 16)
+            return hex.count == 1 ? "0\(hex)" : hex
+        }.joined()
+        let event = AuthorizationAuditEvent(
+            repository: context?.repository,
+            host: context?.host,
+            operation: context?.operation,
+            keyName: secret.name,
+            keyFingerprint: fingerprint,
+            origin: provenance.origin.displayName,
+            outcome: outcome,
+            reason: reason,
+            detail: detail
+        )
+        auditLog.append(event)
     }
 
 }
